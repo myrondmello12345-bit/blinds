@@ -17,7 +17,15 @@
 // only taken for today (or yesterday, around midnight), and each day's board
 // is deleted after a week.
 //
-// Only players signed in with Google or Discord appear. The sign-in step
+// Weekly league (v81): points earned this week (Monday 00:00 UTC to Sunday).
+//   POST /lb/week/submit {token?, iid, name, avatar, week, points} -> {ok, rank, total}
+//   GET  /lb/week/top?n=50 -> {week, total, ends_in, entries}
+//   POST /lb/week/result {token?, iid, week} -> {ok, rank, total}  (a finished week)
+// Open to everyone, like Daily. Points only go up, no faster than a very
+// quick player could earn them. A signed-in player who first played as a
+// guest that week keeps the guest entry's points. Boards are kept 3 weeks.
+//
+// Only players signed in with Google or Discord appear on the all-time boards. The sign-in step
 // (auth.js) hands the game a signed token; a submission without a valid
 // token is refused, so nobody can post scores under someone else's account.
 //
@@ -177,7 +185,7 @@ const lastSubmit = new Map(); // account -> ms
 const ipCounts = new Map();   // ip -> {n, start}
 const topCache = new Map();   // board:n -> {at, body, changes}
 let changes = 0;
-const stats = { dailySubmitted: 0, submitted: 0, refusedToken: 0, refusedRate: 0, clamped: 0, storageErrors: 0 };
+const stats = { dailySubmitted: 0, weekSubmitted: 0, submitted: 0, refusedToken: 0, refusedRate: 0, clamped: 0, storageErrors: 0 };
 
 function ipAllowed(ip) {
   const now = Date.now();
@@ -261,6 +269,8 @@ async function remove(req, res, ip) {
   if (!id) return send(res, 401, { error: 'sign_in_required' });
   try {
     const removed = await store.remove(id);
+    for (let w = utcWeek(); w >= utcWeek() - WEEK_KEEP; w--) await weekly.remove(w, id); // v81
+    weekChanges++;
     lastSubmit.delete(id);
     changes++;
     return send(res, 200, { ok: true, removed });
@@ -424,6 +434,175 @@ async function dailyTop(res, url) {
   }
 }
 
+// ---------------------------------------------------------------- weekly league (v81)
+
+const WEEK_KEEP = 3;
+const WEEK_POINTS_PER_MIN = 12;     // a hard-bot win pays 12 and takes over a minute
+const WEEK_SLACK = 40;
+const WEEK_MAX_PER_BOARD = 500000;
+const WEEK_LATE_MS = 6 * 3600 * 1000; // last week's points still count for 6 hours into Monday
+const utcWeek = (ms = Date.now()) => Math.floor((utcDay(ms) + 3) / 7);
+const weekStart = (w) => (w * 7 - 3) * 86400000;
+
+class MemoryWeek {
+  constructor() { this.weeks = new Map(); this.sorted = new Map(); this.kind = 'memory'; }
+  async get(w, key) { const m = this.weeks.get(w); return m ? (m.get(key) || null) : null; }
+  async put(w, key, rec) {
+    let m = this.weeks.get(w);
+    if (!m) { m = new Map(); this.weeks.set(w, m); }
+    if (!m.has(key) && m.size >= WEEK_MAX_PER_BOARD) return false;
+    m.set(key, rec);
+    const cutoff = utcWeek() - WEEK_KEEP;
+    for (const k of this.weeks.keys()) if (k < cutoff) { this.weeks.delete(k); this.sorted.delete(k); }
+    return true;
+  }
+  async remove(w, key) { const m = this.weeks.get(w); if (m) { m.delete(key); this.sorted.delete(w); } }
+  _list(w) {
+    const m = this.weeks.get(w);
+    if (!m) return [];
+    const c = this.sorted.get(w);
+    if (c && Date.now() - c.at < SORT_REUSE_MS) return c.list;
+    const list = [...m.entries()].map(([k, r]) => ({ k, ...r })).sort((x, y) => (y.points - x.points) || (x.t - y.t));
+    const rank = new Map();
+    list.forEach((r, i) => rank.set(r.k, i + 1));
+    this.sorted.set(w, { at: Date.now(), list, rank });
+    return list;
+  }
+  async top(w, n) { const m = this.weeks.get(w); return { total: m ? m.size : 0, list: this._list(w).slice(0, n) }; }
+  async rank(w, key) {
+    this._list(w);
+    const c = this.sorted.get(w);
+    if (c && c.rank.has(key)) return c.rank.get(key);
+    const m = this.weeks.get(w);
+    if (!m || !m.has(key)) return 0;
+    this.sorted.delete(w); // brand new entry: sort again so it has a rank straight away
+    this._list(w);
+    return this.sorted.get(w).rank.get(key) || 0;
+  }
+}
+
+class UpstashWeek {
+  constructor(upstash) { this.u = upstash; this.kind = 'upstash'; }
+  async get(w, key) {
+    const [v] = await this.u.cmd([['HGET', 'lbw:rec:' + w, key]]);
+    try { return v ? JSON.parse(v) : null; } catch { return null; }
+  }
+  async put(w, key, rec) {
+    const ttl = String((WEEK_KEEP + 1) * 7 * 86400);
+    await this.u.cmd([
+      ['HSET', 'lbw:rec:' + w, key, JSON.stringify(rec)],
+      ['ZADD', 'lbw:' + w, String(rec.points + 1 - rec.t / 1e14), key], // ties: first there wins
+      ['EXPIRE', 'lbw:rec:' + w, ttl],
+      ['EXPIRE', 'lbw:' + w, ttl],
+    ]);
+    return true;
+  }
+  async remove(w, key) { await this.u.cmd([['HDEL', 'lbw:rec:' + w, key], ['ZREM', 'lbw:' + w, key]]); }
+  async top(w, n) {
+    const [keys, total] = await this.u.cmd([['ZREVRANGE', 'lbw:' + w, '0', String(n - 1)], ['ZCARD', 'lbw:' + w]]);
+    if (!keys || !keys.length) return { total: total || 0, list: [] };
+    const [vals] = await this.u.cmd([['HMGET', 'lbw:rec:' + w, ...keys]]);
+    const list = [];
+    for (const v of vals || []) { try { if (v) list.push(JSON.parse(v)); } catch { /* skip */ } }
+    return { total: total || 0, list };
+  }
+  async rank(w, key) {
+    const [r] = await this.u.cmd([['ZREVRANK', 'lbw:' + w, key]]);
+    return r === null || r === undefined ? 0 : Number(r) + 1;
+  }
+}
+
+const weekly = store.kind === 'upstash' ? new UpstashWeek(store) : new MemoryWeek();
+const weekCache = new Map(); // week:n -> {at, body, changes}
+let weekChanges = 0;
+
+// {key, guestKey}: guestKey is set when a signed-in player also sent their install id.
+function whoIs(body) {
+  const iid = (typeof body.iid === 'string' && /^[a-f0-9]{16,32}$/.test(body.iid)) ? 'anon:' + body.iid : '';
+  const acc = readToken(body.token);
+  if (acc) return { key: acc, guestKey: iid };
+  return iid ? { key: iid, guestKey: '' } : null;
+}
+
+async function weekSubmit(req, res, ip) {
+  if (!ipAllowed(ip)) { stats.refusedRate++; return send(res, 429, { error: 'too_many_requests' }); }
+  const body = await readBody(req);
+  const who = body && typeof body === 'object' ? whoIs(body) : null;
+  if (!who) return send(res, 400, { error: 'bad_request' });
+  const now = Date.now();
+  const w = Math.floor(Number(body.week));
+  const cur = utcWeek(now);
+  const late = w === cur - 1 && now - weekStart(cur) < WEEK_LATE_MS;
+  if (!(w === cur || late)) return send(res, 400, { error: 'wrong_week' });
+  const claimed = int(body.points, 1e6);
+  if (claimed < 1) return send(res, 400, { error: 'bad_score' });
+  try {
+    let prev = await weekly.get(w, who.key);
+    if (!prev && who.guestKey) {
+      prev = await weekly.get(w, who.guestKey); // signed in halfway through the week
+      if (prev) await weekly.remove(w, who.guestKey);
+    }
+    // measured from the start of the week, so a phone that was offline for
+    // days can still hand in what it really earned
+    const since = prev ? prev.at : weekStart(w);
+    const allowed = (prev ? prev.points : 0) + Math.floor(WEEK_POINTS_PER_MIN * Math.max(0, now - since) / 60000) + WEEK_SLACK;
+    if (claimed > allowed) stats.clamped++;
+    const points = Math.max(prev ? prev.points : 0, Math.min(claimed, allowed));
+    const rec = { name: cleanName(body.name), avatar: cleanAvatar(body.avatar), points, t: prev && prev.points === points ? prev.t : now, at: now };
+    await weekly.put(w, who.key, rec);
+    stats.weekSubmitted++;
+    weekChanges++;
+    const [rank, { total }] = await Promise.all([weekly.rank(w, who.key), weekly.top(w, 1)]);
+    return send(res, 200, { ok: true, week: w, points, rank, total });
+  } catch (err) {
+    stats.storageErrors++;
+    console.error('weekly storage error:', err.message);
+    return send(res, 503, { error: 'storage_unavailable' });
+  }
+}
+
+async function weekTop(res, url) {
+  const w = utcWeek();
+  const n = Math.max(1, Math.min(int(url.searchParams.get('n') || 50, MAX_TOP), MAX_TOP));
+  const key = w + ':' + n;
+  const hit = weekCache.get(key);
+  const age = hit ? Date.now() - hit.at : Infinity;
+  if (hit && age < TOP_CACHE_MS && (hit.changes === weekChanges || age < SORT_REUSE_MS)) return send(res, 200, hit.body);
+  try {
+    const { total, list } = await weekly.top(w, n);
+    const body = { week: w, total, ends_in: Math.floor((weekStart(w + 1) - Date.now()) / 1000),
+      entries: list.map((r, i) => ({ rank: i + 1, name: r.name, avatar: r.avatar, score: r.points })) };
+    weekCache.set(key, { at: Date.now(), body, changes: weekChanges });
+    if (weekCache.size > 20) for (const k of weekCache.keys()) { weekCache.delete(k); if (weekCache.size <= 10) break; }
+    return send(res, 200, body);
+  } catch (err) {
+    stats.storageErrors++;
+    console.error('weekly storage error:', err.message);
+    return send(res, 503, { error: 'storage_unavailable' });
+  }
+}
+
+// The final rank of a week that is over (the game pays the prize itself).
+async function weekResult(req, res, ip) {
+  if (!ipAllowed(ip)) { stats.refusedRate++; return send(res, 429, { error: 'too_many_requests' }); }
+  const body = await readBody(req);
+  const who = body && typeof body === 'object' ? whoIs(body) : null;
+  const w = body ? Math.floor(Number(body.week)) : NaN;
+  const cur = utcWeek();
+  if (!who || !(w < cur && w >= cur - WEEK_KEEP)) return send(res, 400, { error: 'bad_request' });
+  if (w === cur - 1 && Date.now() - weekStart(cur) < 60000) return send(res, 425, { error: 'too_early' });
+  try {
+    let rank = await weekly.rank(w, who.key);
+    if (!rank && who.guestKey) rank = await weekly.rank(w, who.guestKey);
+    const { total } = await weekly.top(w, 1);
+    return send(res, 200, { ok: true, week: w, rank, total });
+  } catch (err) {
+    stats.storageErrors++;
+    console.error('weekly storage error:', err.message);
+    return send(res, 503, { error: 'storage_unavailable' });
+  }
+}
+
 // Returns true when it handled the request.
 function handle(req, res, ip) {
   const url = new URL(req.url, 'http://x');
@@ -438,6 +617,9 @@ function handle(req, res, ip) {
   if (url.pathname === '/lb/delete' && req.method === 'POST') { remove(req, res, ip); return true; }
   if (url.pathname === '/lb/daily/submit' && req.method === 'POST') { dailySubmit(req, res, ip); return true; }
   if (url.pathname === '/lb/daily/top' && req.method === 'GET') { dailyTop(res, url); return true; }
+  if (url.pathname === '/lb/week/submit' && req.method === 'POST') { weekSubmit(req, res, ip); return true; }
+  if (url.pathname === '/lb/week/top' && req.method === 'GET') { weekTop(res, url); return true; }
+  if (url.pathname === '/lb/week/result' && req.method === 'POST') { weekResult(req, res, ip); return true; }
   send(res, 404, { error: 'not_found' });
   return true;
 }
@@ -446,4 +628,4 @@ function info() {
   return { storage: store.kind, ...stats };
 }
 
-module.exports = { handle, makeToken, readToken, cleanName, info, utcDay, _store: store, _daily: daily };
+module.exports = { handle, makeToken, readToken, cleanName, info, utcDay, utcWeek, weekStart, _store: store, _daily: daily, _weekly: weekly };

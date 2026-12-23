@@ -41,10 +41,16 @@ const analytics = require('./analytics');
 const friends = require('./friends');
 const cloud = require('./cloud');
 
+const AD_UNIT = /^ca-app-pub-\d{10,20}\/\d{6,12}$/;
 function adsConfig() {
   const on = /^(1|true|yes|on)$/i.test(String(process.env.ADS_ON || '').trim());
   const unit = String(process.env.ADMOB_REWARDED_ID || '').trim();
-  return { ads: on, rewarded_id: /^ca-app-pub-\d{10,20}\/\d{6,12}$/.test(unit) ? unit : '' };
+  // v81: full-screen ads between matches have their own switch and ad unit.
+  // They stay off unless BOTH are set. ADMOB_INTERSTITIAL_ID=test shows Google's test ad.
+  const fullOn = /^(1|true|yes|on)$/i.test(String(process.env.INTERSTITIAL_ON || '').trim());
+  const fullUnit = String(process.env.ADMOB_INTERSTITIAL_ID || '').trim();
+  const fullId = (AD_UNIT.test(fullUnit) || fullUnit === 'test') ? fullUnit : '';
+  return { ads: on, rewarded_id: AD_UNIT.test(unit) ? unit : '', full: on && fullOn && fullId !== '', full_id: fullId };
 }
 
 const num = (name, fallback) => {

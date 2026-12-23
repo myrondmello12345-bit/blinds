@@ -26,7 +26,13 @@ const EVENTS = new Set([
   'level_up', 'shop_buy', 'gem_buy', 'iap_start', 'iap_done',
   'signin', 'lb_open', 'settings', 'review_prompt', 'reminder_on', 'reminder_off',
   'chat_quick', 'chat_typed', 'lang',
+  // v81: videos and full-screen ads (these were never counted before), and the new features
+  'ad_watched', 'ad_skipped', 'ad_full', 'iap_problem', 'boardgame',
+  'mission_done', 'chest_open', 'spin', 'deal', 'event_claim', 'league_paid',
+  'tower_start', 'tower_win', 'tower_loss', 'streak_saved',
 ]);
+// v81: these are also counted separately for guests and signed-in players.
+const SPLIT = new Set(['day_active', 'session', 'match_start', 'match_end', 'first_match', 'first_win', 'daily_done', 'ad_watched', 'iap_done', 'shop_buy']);
 const MAX_EVENTS = 60;
 const MAX_BODY = 8192;
 const MAX_BATCHES_PER_IP_PER_MIN = 30;
@@ -186,11 +192,14 @@ function ingest(body, now = Date.now()) {
   const today = day(now);
   const v = (typeof body.v === 'string' && /^[0-9]{1,4}$/.test(body.v)) ? body.v : '';
   const lang = okLabel(body.lang) ? body.lang : '';
+  // v81+: 1 = signed in with Google / Discord, 0 = guest. Older versions don't say.
+  const who = body.s === 1 ? 'signed' : (body.s === 0 ? 'guest' : '');
   let n = 0;
   for (const ev of body.events.slice(0, MAX_EVENTS)) {
     if (!ev || typeof ev !== 'object' || !EVENTS.has(ev.e)) continue;
     n++;
     inc(pendDay, today, ev.e);
+    if (who && SPLIT.has(ev.e)) inc(pendDay, today, who + ':' + ev.e);
     if (okLabel(ev.k)) {
       const f = ev.e + ':' + ev.k;
       if (allowField(today, f)) inc(pendDay, today, f);
@@ -272,6 +281,16 @@ function topFields(rows, prefix, limit = 12) {
   return Object.entries(sum).sort((a, b) => b[1] - a[1]).slice(0, limit);
 }
 
+// v81: guests next to signed-in players, last 7 days.
+const SPLIT_ROWS = [['day_active', 'Players (per day, added up)'], ['session', 'Times opened'], ['match_start', 'Matches started'], ['match_end', 'Matches finished'], ['first_match', 'First ever match'], ['first_win', 'First ever win'], ['daily_done', 'Daily BLINDS finished'], ['ad_watched', 'Videos watched'], ['shop_buy', 'Shop items bought'], ['iap_done', 'Purchases (real money)']];
+function splitTable(rows) {
+  const sum = (f) => rows.slice(0, 7).reduce((a, r) => a + (r.all[f] || 0), 0);
+  const g = sum('guest:day_active'), s = sum('signed:day_active');
+  const line = ([e, label]) => `<tr><td>${esc(label)}</td><td>${sum('guest:' + e)}</td><td>${sum('signed:' + e)}</td></tr>`;
+  const per = `<tr><td>Matches per player per day</td><td>${g ? (sum('guest:match_start') / g).toFixed(1) : '-'}</td><td>${s ? (sum('signed:match_start') / s).toFixed(1) : '-'}</td></tr>`;
+  return `<div class="card"><h3>Guests and signed-in players (7 days)</h3><table><tr><th></th><th>Guests</th><th>Signed in</th></tr>${SPLIT_ROWS.map(line).join('')}${per}</table><p class="m">Counted from game version 81 on.</p></div>`;
+}
+
 function page(rep) {
   const pct = (v) => (v === null ? '<span class="m">-</span>' : v + '%');
   const rows = rep.days.map((r) => `<tr><td>${r.day}</td><td>${r.active}</td><td>${r.installs}</td><td>${r.sessions}</td><td>${r.matches}</td><td>${r.matchesPerPlayer}</td>` +
@@ -282,7 +301,7 @@ function page(rep) {
 <style>body{font:14px system-ui,sans-serif;margin:16px;background:#10283A;color:#F4F1E8}h1{font-size:22px}table{border-collapse:collapse;width:100%}td,th{padding:5px 8px;border-bottom:1px solid #24465e;text-align:right;white-space:nowrap}td:first-child,th:first-child{text-align:left}th{color:#FFD33D;font-weight:600}.wrap{overflow-x:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:16px}.card{background:#173B4D;border-radius:10px;padding:10px 12px}.card h3{margin:0 0 6px;font-size:15px;color:#FFD33D}.m{color:#8fb0c4}p{color:#bcd0dc}</style></head><body>
 <h1>BLINDS stats</h1><p>Counts per day (UTC), newest first. Storage: ${esc(rep.storage)}. Retention = share of that day's new installs who opened the game again N days later (blank until that day has come).</p>
 <div class="wrap"><table><tr><th>Day</th><th>Players</th><th>Installs</th><th>Sessions</th><th>Matches</th><th>Matches/player</th><th>Tutorial done</th><th>First match</th><th>Daily done</th>${RET_DAYS.map((k) => `<th>D${k}</th>`).join('')}</tr>${rows}</table></div>
-<div class="grid">${list('Where sessions ended (7 days)', topFields(rep.days, 'session_end:'))}${list('Screens opened (7 days)', topFields(rep.days, 'screen:'))}${list('Match modes (7 days)', topFields(rep.days, 'match_start:'))}${list('Match results (7 days)', topFields(rep.days, 'match_end:'))}${list('Left mid-match (7 days)', topFields(rep.days, 'match_quit:'))}${list('Shop buys (7 days)', topFields(rep.days, 'shop_buy:'))}${list('Languages (7 days)', topFields(rep.days, 'lang:'))}${list('Game versions (7 days)', topFields(rep.days, 'v:'))}</div>
+<div class="grid">${splitTable(rep.days)}${list('Videos watched, by place (7 days)', topFields(rep.days, 'ad_watched:'))}${list('Full-screen ads (7 days)', topFields(rep.days, 'ad_full:'))}${list('Tower floors beaten (7 days)', topFields(rep.days, 'tower_win:'))}${list('Missions finished (7 days)', topFields(rep.days, 'mission_done:'))}${list('Board game button (7 days)', topFields(rep.days, 'boardgame:'))}${list('Where sessions ended (7 days)', topFields(rep.days, 'session_end:'))}${list('Screens opened (7 days)', topFields(rep.days, 'screen:'))}${list('Match modes (7 days)', topFields(rep.days, 'match_start:'))}${list('Match results (7 days)', topFields(rep.days, 'match_end:'))}${list('Left mid-match (7 days)', topFields(rep.days, 'match_quit:'))}${list('Shop buys (7 days)', topFields(rep.days, 'shop_buy:'))}${list('Languages (7 days)', topFields(rep.days, 'lang:'))}${list('Game versions (7 days)', topFields(rep.days, 'v:'))}</div>
 <p class="m">Generated ${esc(rep.generated)}</p></body></html>`;
 }
 
@@ -320,4 +339,4 @@ function handle(req, res, ip) {
 
 function info() { return { storage: counts.kind, ...stats }; }
 
-module.exports = { handle, info, flush, ingest, report, EVENTS, _counts: counts };
+module.exports = { handle, info, flush, ingest, report, page, EVENTS, _counts: counts };

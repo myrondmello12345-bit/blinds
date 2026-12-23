@@ -229,6 +229,8 @@ button opens. Redeploy.
 |---|---|
 | `ADS_ON` | `true` turns ads on in every copy of the game (next time it starts). Remove it or set `false` to turn them off. |
 | `ADMOB_REWARDED_ID` | your AdMob **rewarded ad unit** ID, `ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY`. Until it is set the game shows Google's test ad (no money). |
+| `INTERSTITIAL_ON` | v81: `true` turns on the full-screen ads between matches (needs `ADS_ON` too). Leave out for none. |
+| `ADMOB_INTERSTITIAL_ID` | v81: your AdMob **interstitial ad unit** ID, or `test` for Google's test ad. Until it is set no full-screen ads show. |
 | `ADMOB_PUB_ID` | your AdMob publisher ID, `pub-XXXXXXXXXXXXXXXX`. Makes `https://blinds-3kcj.onrender.com/app-ads.txt` work. |
 
 `npm test` also runs `test/ads.test.js`.
